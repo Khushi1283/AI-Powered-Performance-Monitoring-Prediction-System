@@ -26,6 +26,20 @@ def get_run_files():
 def load_run_data(file):
     return json.loads(file.read_text())
 
+def get_run_label(file: Path) -> str:
+    """
+    Human-friendly label for run pickers.
+    Falls back to the filename stem for older runs.
+    """
+    try:
+        data = load_run_data(file)
+        run_name = (data.get("run_name") or "").strip()
+        if run_name:
+            return f"{run_name} ({file.stem})"
+    except Exception:
+        pass
+    return file.stem
+
 st.sidebar.title("⚙️ Controls")
 if st.sidebar.button("🗑️ Clear History"):
     for file in get_run_files():
@@ -41,6 +55,7 @@ left_col, mid_col = st.columns([1, 2])
 
 with left_col:
     st.header("🚀 Run New Load Test")
+    run_name = st.text_input("Run name", placeholder="e.g. Baseline - v1.2.0")
     base_url = st.text_input("Base URL", "https://httpbin.org")
     endpoint = st.text_input("Endpoint", "/delay/1")
     num_users = st.slider("Number of Users", 1, 100, 10)
@@ -70,6 +85,10 @@ with left_col:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             env["LOCUST_ENDPOINT"] = endpoint
+            env["RUN_NAME"] = (run_name or "").strip()
+            env["LOCUST_NUM_USERS"] = str(int(num_users))
+            env["LOCUST_SPAWN_RATE"] = str(float(spawn_rate))
+            env["LOCUST_DURATION_SECONDS"] = str(int(duration))
             creationflags = 0
             if sys.platform == "win32":
                 creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -140,8 +159,8 @@ with left_col:
     elif len(run_files) == 1:
         st.info("ℹ️ 1 test run found. Please initiate one more run.")
     else:
-        run1 = st.selectbox("Select Run 1", run_files, format_func=lambda x: x.stem)
-        run2 = st.selectbox("Select Run 2", run_files, index=1, format_func=lambda x: x.stem)
+        run1 = st.selectbox("Select Run 1", run_files, format_func=get_run_label)
+        run2 = st.selectbox("Select Run 2", run_files, index=1, format_func=get_run_label)
 
 with mid_col:
     st.subheader("📈 Performance Comparison Graph")
@@ -153,12 +172,132 @@ with mid_col:
         st.markdown("<div style='color:#aaa; font-size:1.1rem; margin-bottom: 18px;'>Select runs to display the Summary.</div>", unsafe_allow_html=True)
     ai_analysis_placeholder = st.empty()
 
+    st.subheader("🤖 ML anomaly detection")
+    st.caption(
+        "Isolation Forest flags runs that sit in unusual regions of the metric space; "
+        "the time-series check flags sudden spikes in avg or p95 vs your recent runs."
+    )
+    run_files_ml = get_run_files()
+    if len(run_files_ml) < 2:
+        st.info("Save at least two runs to enable ML detection.")
+    else:
+        ml_scan = st.button("Run ML scan (all saved runs)")
+        ml_run2 = False
+        if (
+            "run1" in locals()
+            and "run2" in locals()
+            and run1 != run2
+            and len(run_files_ml) >= 3
+        ):
+            ml_run2 = st.button("ML: is Run 2 anomalous vs all other runs?")
+
+        if ml_scan or ml_run2:
+            from utils.performance_anomaly import analyze_runs, score_single_run_vs_others
+
+            if ml_scan:
+                rows, warns = analyze_runs(
+                    run_files_ml,
+                    load_json=lambda p: json.loads(p.read_text(encoding="utf-8")),
+                )
+                for w in warns:
+                    st.warning(w)
+                if not rows:
+                    st.info("No runs could be analyzed. Check that your run JSON files are readable.")
+                elif rows:
+                    df_ml = pd.DataFrame(
+                        [
+                            {
+                                "Run": r.label,
+                                "IF": r.isolation_forest,
+                                "IF score": r.if_score,
+                                "TS z (avg)": r.ts_avg_z,
+                                "TS z (p95)": r.ts_p95_z,
+                                "Signal": r.degradation_hint,
+                            }
+                            for r in rows
+                        ]
+                    )
+                    st.dataframe(df_ml, use_container_width=True)
+                    n_out = sum(1 for r in rows if r.isolation_forest == "outlier")
+                    n_ts = sum(
+                        1
+                        for r in rows
+                        if (r.ts_avg_z is not None and r.ts_avg_z >= 2.0)
+                        or (r.ts_p95_z is not None and r.ts_p95_z >= 2.0)
+                    )
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Runs scanned", len(rows))
+                    c2.metric("IF outliers", n_out)
+                    c3.metric("TS spike flags", n_ts)
+
+            if ml_run2:
+                others = [p for p in run_files_ml if p != run2]
+                label, score, wlist = score_single_run_vs_others(
+                    run2,
+                    others,
+                    load_json=lambda p: json.loads(p.read_text(encoding="utf-8")),
+                )
+                for w in wlist:
+                    st.warning(w)
+                if label is not None:
+                    st.success(
+                        f"Run 2 ({get_run_label(run2)}): Isolation Forest vs cohort = **{label}** "
+                        f"(score {score:.4f}). "
+                        + (
+                            "Treat as potential regression if this run is newer and latency/error rose."
+                            if label == "outlier"
+                            else "Looks consistent with your other saved runs."
+                        )
+                    )
+
+    st.subheader("🔮 Load → latency prediction")
+    st.caption(
+        "Trains **Ridge regression** (linear) on runs that include **num_users**, **spawn_rate**, and "
+        "**duration_seconds**. Older runs without those fields are ignored. "
+        "Predictions outside the load range you have tested are **extrapolations**—use as estimates only."
+    )
+    pred_files = get_run_files()
+    n_with_load = 0
+    for pf in pred_files:
+        try:
+            d = load_run_data(pf)
+            if d.get("num_users") is not None and d.get("spawn_rate") is not None and d.get("duration_seconds") is not None:
+                n_with_load += 1
+        except Exception:
+            pass
+    st.metric("Runs with load metadata (usable for training)", f"{n_with_load} / {len(pred_files)}")
+    pu = st.slider("Predict: number of users", 1, 100, 20, key="pred_users")
+    pr = st.slider("Predict: spawn rate (users/sec)", 1, 50, 5, key="pred_spawn")
+    pdur = st.slider("Predict: duration (seconds)", 5, 120, 30, key="pred_duration")
+    if st.button("Predict avg / p95 / error rate"):
+        from utils.load_prediction import predict_from_runs
+
+        result = predict_from_runs(
+            pred_files,
+            float(pu),
+            float(pr),
+            float(pdur),
+            load_json=lambda p: json.loads(p.read_text(encoding="utf-8")),
+        )
+        for w in result.warnings:
+            st.warning(w)
+        if result.training_samples >= 3:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Predicted avg (ms)", f"{result.avg_response_time_ms:,.2f}")
+            c2.metric("Predicted p95 (ms)", f"{result.p95_response_time_ms:,.2f}")
+            c3.metric("Predicted error rate (%)", f"{result.error_rate_pct:,.2f}")
+        if result.training_table:
+            st.caption("Training rows used for this fit")
+            st.dataframe(pd.DataFrame(result.training_table), use_container_width=True)
+
 if 'run1' in locals() and 'run2' in locals() and run1 != run2:
     compare_col, ai_col = st.columns([1, 1])
     with compare_col:
         if st.button("Compare Performance"):
             data1 = load_run_data(run1)
             data2 = load_run_data(run2)
+            run1_label = get_run_label(run1)
+            run2_label = get_run_label(run2)
             metrics = [
                 ("Avg Response Time (ms)", data1.get("avg_response_time", 0), data2.get("avg_response_time", 0)),
                 ("95th Percentile (ms)", data1.get("p95_response_time", 0), data2.get("p95_response_time", 0)),
@@ -167,8 +306,8 @@ if 'run1' in locals() and 'run2' in locals() and run1 != run2:
             ]
             df = pd.DataFrame({
                 "Metric": [m[0] for m in metrics],
-                run1.stem: [m[1] for m in metrics],
-                run2.stem: [m[2] for m in metrics],
+                run1_label: [m[1] for m in metrics],
+                run2_label: [m[2] for m in metrics],
             })
             df = df.set_index("Metric")
             comparison_chart_placeholder.bar_chart(df)
@@ -181,6 +320,8 @@ if 'run1' in locals() and 'run2' in locals() and run1 != run2:
                 loading_msg = loading_placeholder.markdown("<div style='color:#aaa; font-size:1.1rem;'>⏳ Generating analysis...</div>", unsafe_allow_html=True)
                 analysis_text, diff_metrics = run_claude_analysis(run1, run2)
                 if diff_metrics:
+                    run1_label = get_run_label(run1)
+                    run2_label = get_run_label(run2)
                     filtered = [m for m in diff_metrics if isinstance(m.get('Before'), (int, float)) and isinstance(m.get('After'), (int, float))]
                     if filtered:
                         import plotly.graph_objects as go
@@ -189,19 +330,19 @@ if 'run1' in locals() and 'run2' in locals() and run1 != run2:
                         fig.add_trace(go.Bar(
                             x=diff_df['Metric'],
                             y=diff_df['Before'],
-                            name='Before',
+                            name=run1_label,
                             marker_color='rgba(255, 99, 132, 0.7)'
                         ))
                         fig.add_trace(go.Bar(
                             x=diff_df['Metric'],
                             y=diff_df['After'],
-                            name='After',
+                            name=run2_label,
                             marker_color='rgba(54, 162, 235, 0.7)'
                         ))
                         fig.add_trace(go.Bar(
                             x=diff_df['Metric'],
                             y=diff_df['% Change'],
-                            name='% Change',
+                            name='% Change (Run 2 vs Run 1)',
                             marker_color='rgba(100, 255, 100, 0.7)'
                         ))
                         fig.update_layout(
@@ -210,8 +351,8 @@ if 'run1' in locals() and 'run2' in locals() and run1 != run2:
                             xaxis_title='Metric',
                             yaxis_title='Value',
                             legend=dict(font=dict(size=16)),
-                            xaxis=dict(tickfont=dict(size=18), titlefont=dict(size=20)),
-                            yaxis=dict(tickfont=dict(size=18), titlefont=dict(size=20)),
+                            xaxis=dict(tickfont=dict(size=18), title=dict(font=dict(size=20))),
+                            yaxis=dict(tickfont=dict(size=18), title=dict(font=dict(size=20))),
                             margin=dict(l=40, r=40, t=60, b=120),
                             height=600,
                             font=dict(size=18)

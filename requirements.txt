@@ -7,3 +7,5 @@ fastapi
 uvicorn
 fpdf
 plotly
+numpy
+scikit-learn

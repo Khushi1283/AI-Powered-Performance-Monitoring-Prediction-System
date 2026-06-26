@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from datetime import datetime
 import os
+from typing import Optional
 
 response_times = []
 error_count = 0
@@ -34,6 +35,29 @@ def write_run_summary(environment, **kwargs):
     avg_response = mean(response_times)
     p95 = sorted(response_times)[int(0.95 * len(response_times)) - 1]
     error_rate = (error_count / request_count) * 100 if request_count > 0 else 0
+    run_name = (os.environ.get("RUN_NAME") or "").strip()
+
+    def _env_int(name: str) -> Optional[int]:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return None
+        try:
+            return int(float(raw))
+        except ValueError:
+            return None
+
+    def _env_float(name: str) -> Optional[float]:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    num_users = _env_int("LOCUST_NUM_USERS")
+    spawn_rate = _env_float("LOCUST_SPAWN_RATE")
+    duration_seconds = _env_int("LOCUST_DURATION_SECONDS")
 
     run_data = {
         "run_id": datetime.now().strftime("%Y%m%d-%H%M%S"),
@@ -44,6 +68,14 @@ def write_run_summary(environment, **kwargs):
         "endpoint": os.environ.get("LOCUST_ENDPOINT", "/delay/1"),
         "timestamp": datetime.now().isoformat()
     }
+    if num_users is not None:
+        run_data["num_users"] = num_users
+    if spawn_rate is not None:
+        run_data["spawn_rate"] = round(spawn_rate, 2)
+    if duration_seconds is not None:
+        run_data["duration_seconds"] = duration_seconds
+    if run_name:
+        run_data["run_name"] = run_name
 
     output_dir = Path(__file__).resolve().parent.parent / "data" / "runs"
     output_dir.mkdir(parents=True, exist_ok=True)

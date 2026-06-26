@@ -21,7 +21,7 @@ def call_mcp_tool(baseline_path, test_path):
 
     try:
         proc = subprocess.Popen(
-            ["python", str(CLAUDE_MCP_PATH)],
+            [sys.executable, str(CLAUDE_MCP_PATH)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -59,8 +59,5 @@ if __name__ == "__main__":
 
     baseline_path = sys.argv[1]
     test_path = sys.argv[2]
-    with open(baseline_path, 'r') as f1, open(test_path, 'r') as f2:
-        baseline = json.load(f1)
-        test = json.load(f2)
-    result = call_mcp_tool(baseline, test)
+    result = call_mcp_tool(baseline_path, test_path)
     print(json.dumps(result, indent=2))
